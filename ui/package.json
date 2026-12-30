@@ -53,5 +53,11 @@
   },
   "devDependencies": {
     "@types/qrcode": "^1.4.2"
+  },
+  "jest": {
+    "transformIgnorePatterns": [
+      "[/\\\\]node_modules[/\\\\](?!smart-health-card-decoder[/\\\\]).+\\.(js|jsx|mjs|cjs|ts|tsx)$",
+      "^.+\\.module\\.(css|sass|scss)$"
+    ]
   }
 }

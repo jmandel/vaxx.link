@@ -255,6 +255,7 @@ class ServerStateSync {
     this.dispatch = dispatch;
     this.storeRef = stateRef;
     this.server = server;
+    this.previousStore = stateRef.current;
   }
 
   async createShl(label: string, datasetId: number, serverConfig: SHLinkConfig) {
@@ -280,8 +281,19 @@ class ServerStateSync {
   }
   async appStateChange() {
     let store = this.storeRef.current;
+    if (store.vaccines !== this.previousStore?.vaccines) {
+      if (Object.keys(store.vaccines).length === 0) {
+        localStorage.removeItem('vaccines');
+      } else {
+        localStorage.setItem('vaccines', JSON.stringify(store.vaccines));
+      }
+    }
     if (store.sharing !== this.previousStore?.sharing) {
-      localStorage.setItem('shlinks', JSON.stringify(store.sharing));
+      if (isDefaultSharing(store.sharing)) {
+        localStorage.removeItem('shlinks');
+      } else {
+        localStorage.setItem('shlinks', JSON.stringify(store.sharing));
+      }
     }
 
     this.deactivateShlsIfNeeded(store);
@@ -372,18 +384,24 @@ const defaultDatasets: DataSet[] = [
   }
 ];
 
-const defaultImmunizations: Promise<StoredSHC[]> = Promise.all(
-  shcJwsFixtures.map(async (jws, i) => {
-    const context = new shdc.Context();
-    context.compact = jws;
-    const payload = (await shdc.low.decode.jws.compact(context)).jws.payload;
-    return {
-      id: i,
-      jws,
-      payload,
-    };
-  }),
-);
+let defaultImmunizationsPromise: Promise<StoredSHC[]> | undefined;
+function getDefaultImmunizations(): Promise<StoredSHC[]> {
+  if (!defaultImmunizationsPromise) {
+    defaultImmunizationsPromise = Promise.all(
+      shcJwsFixtures.map(async (jws, i) => {
+        const context = new shdc.Context();
+        context.compact = jws;
+        const payload = (await shdc.low.decode.jws.compact(context)).jws.payload;
+        return {
+          id: i,
+          jws,
+          payload,
+        };
+      }),
+    );
+  }
+  return defaultImmunizationsPromise;
+}
 
 export function SHLinkCreate() {
   let navigate = useNavigate();
@@ -426,7 +444,7 @@ export function SHLinkCreate() {
     }
 
     const label = (custom ? datasetName : ds.name);
-    await serverSyncer.createShl(label, datasetId, {
+    await serverSyncer!.createShl(label, datasetId, {
       passcode: usePasscode ? passcode : undefined,
       exp: expires ? new Date(expiresDate).getTime() / 1000 : undefined,
     });
@@ -623,8 +641,15 @@ type AppAction =
       vaccine: StoredSHC;
     }
   | {
+      type: 'vaccines-add';
+      vaccines: StoredSHC[];
+    }
+  | {
       type: 'vaccine-delete';
       vaccine: StoredSHC;
+    }
+  | {
+      type: 'app-reset';
     }
   | {
     type: 'dataset-add';
@@ -659,7 +684,64 @@ type AppAction =
       shlServerStatus?: SHLinkStatus;
     };
 
+function getDefaultSharing(): Record<number, DataSet> {
+  return Object.fromEntries(defaultDatasets.map((o) => [o.id, { ...o, shlinks: {} }] as const));
+}
+
+function isDefaultSharing(sharing: Record<number, DataSet>): boolean {
+  const datasets = Object.values(sharing);
+  return (
+    datasets.length === defaultDatasets.length &&
+    defaultDatasets.every(
+      (def) =>
+        sharing[def.id]?.name === def.name &&
+        Object.keys(sharing[def.id]?.shlinks ?? {}).length === 0,
+    )
+  );
+}
+
+function loadSavedVaccines(): Record<number, StoredSHC> {
+  const raw = localStorage.getItem('vaccines');
+  if (!raw) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return Object.fromEntries(parsed.map((v, i) => [v?.id ?? i, v]));
+    }
+    return parsed ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function loadSavedSharing(): Record<number, DataSet> {
+  const raw = localStorage.getItem('shlinks');
+  if (!raw) {
+    return getDefaultSharing();
+  }
+  try {
+    return JSON.parse(raw) ?? getDefaultSharing();
+  } catch {
+    return getDefaultSharing();
+  }
+}
+
+function getInitialState(): AppState {
+  return {
+    vaccines: loadSavedVaccines(),
+    sharing: loadSavedSharing(),
+  };
+}
+
 function reducer(state: AppState, action: AppAction): AppState {
+  if (action.type === 'app-reset') {
+    return {
+      vaccines: {},
+      sharing: getDefaultSharing(),
+    };
+  }
   if (action.type === 'dataset-add') {
     return produce(state, (state) => {
       state.sharing[action.ds.id] = action.ds;
@@ -668,6 +750,13 @@ function reducer(state: AppState, action: AppAction): AppState {
   if (action.type === 'vaccine-add') {
     return produce(state, (state) => {
       state.vaccines[action.vaccine.id] = action.vaccine;
+    });
+  }
+  if (action.type === 'vaccines-add') {
+    return produce(state, (state) => {
+      for (const vaccine of action.vaccines) {
+        state.vaccines[vaccine.id] = vaccine;
+      }
     });
   }
   if (action.type === 'shl-add') {
@@ -723,35 +812,46 @@ export function SettingsPage() {
 }
 
 export function Vaccines() {
-  let { store } = useStore();
+  let { store, dispatch } = useStore();
   let vaccines = Object.values(store.vaccines);
+
+  async function loadSampleData() {
+    const vs = await getDefaultImmunizations();
+    dispatch({ type: 'vaccines-add', vaccines: vs });
+  }
+
+  function clearAllData() {
+    dispatch({ type: 'app-reset' });
+  }
+
   return (
-    <ol>
-      {vaccines.map((v, i) => {
-        let fe = v.payload?.vc?.credentialSubject?.fhirBundle?.entry;
-        let drug = cvx[fe[1].resource.vaccineCode.coding[0].code as string] || 'immunization';
-        let location = fe[1].resource?.performer?.[0]?.actor?.display || 'location';
-        return (
-          <li key={i} style={{ fontFamily: 'monospace' }}>
-            {fe[1].resource.occurrenceDateTime} {fe[0].resource.name[0].given} {fe[0].resource.name[0].family}{' '}
-            {drug.slice(0, 23)}
-            {drug.length > 20 ? '...' : ''} at {location}
-          </li>
-        );
-      })}
-    </ol>
+    <>
+      {vaccines.length === 0 && (
+        <button onClick={loadSampleData}>Load sample data</button>
+      )}
+      <ol>
+        {vaccines.map((v, i) => {
+          let fe = v.payload?.vc?.credentialSubject?.fhirBundle?.entry;
+          let drug = cvx[fe[1].resource.vaccineCode.coding[0].code as string] || 'immunization';
+          let location = fe[1].resource?.performer?.[0]?.actor?.display || 'location';
+          return (
+            <li key={v.id ?? i} style={{ fontFamily: 'monospace' }}>
+              {fe[1].resource.occurrenceDateTime} {fe[0].resource.name[0].given} {fe[0].resource.name[0].family}{' '}
+              {drug.slice(0, 23)}
+              {drug.length > 20 ? '...' : ''} at {location}
+            </li>
+          );
+        })}
+      </ol>
+      <button onClick={clearAllData}>Clear all data</button>
+    </>
   );
 }
 
-let serverSyncer: ServerStateSync;
+let serverSyncer: ServerStateSync | undefined;
 let server = realServer;
 function App() {
-  let [store, dispatch] = useReducer(reducer, {
-    vaccines: [],
-    sharing: localStorage.getItem('shlinks')
-      ? JSON.parse(localStorage.getItem('shlinks')!)
-      : Object.fromEntries(defaultDatasets.map((o) => [o.id, o] as const)),
-  });
+  let [store, dispatch] = useReducer(reducer, undefined, getInitialState);
 
   let storeRef = useRef(store);
   useEffect(() => {
@@ -785,7 +885,9 @@ function App() {
 
   useEffect(() => {
     serverSyncer = new ServerStateSync(storeRef, dispatch, server);
-    defaultImmunizations.then((vs) => vs.forEach((vaccine) => dispatch({ type: 'vaccine-add', vaccine })));
+    return () => {
+      serverSyncer = undefined;
+    };
   }, []);
 
   let location = useLocation();
